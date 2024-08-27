@@ -13,3 +13,4 @@ ZeroTrust is a neccessity.
 - Send everything trough a webserver, allowing the clients to connect without knowing each other's IP addresses
 - Better cursor interpolation and more reliable keyboard and mouse input is required
 - Add an option to move the cursor for the client connected to the one sharing their screen, for gaming support (ex: Minecraft relies on this)
+- Allow the switch between mjpeg (higher quality, single frame | current) and h.264 (lower quality, frame difference)
