@@ -1,0 +1,227 @@
+package cursor
+
+import (
+	"fmt"
+	"image"
+	"reflect"
+	"syscall"
+	"unsafe"
+
+	"github.com/disintegration/gift"
+	"github.com/lxn/win"
+	"golang.org/x/sys/windows"
+)
+
+var (
+	user32        = windows.NewLazySystemDLL("user32.dll")
+	getCursorInfo = user32.NewProc("GetCursorInfo")
+	getIconInfo   = user32.NewProc("GetIconInfo")
+
+	gdi32     = windows.NewLazySystemDLL("gdi32.dll")
+	getDIBits = gdi32.NewProc("GetDIBits")
+
+	modUser32         = syscall.NewLazyDLL("User32.dll")
+	procFindWindow    = modUser32.NewProc("FindWindowW")
+	procGetClientRect = modUser32.NewProc("GetClientRect")
+	procGetDC         = modUser32.NewProc("GetDC")
+	procReleaseDC     = modUser32.NewProc("ReleaseDC")
+
+	modGdi32                   = syscall.NewLazyDLL("Gdi32.dll")
+	procBitBlt                 = modGdi32.NewProc("BitBlt")
+	procCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
+	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
+	procCreateDIBSection       = modGdi32.NewProc("CreateDIBSection")
+	procDeleteDC               = modGdi32.NewProc("DeleteDC")
+	procDeleteObject           = modGdi32.NewProc("DeleteObject")
+	procGetDeviceCaps          = modGdi32.NewProc("GetDeviceCaps")
+	procSelectObject           = modGdi32.NewProc("SelectObject")
+
+	modShcore                  = syscall.NewLazyDLL("Shcore.dll")
+	procSetProcessDpiAwareness = modShcore.NewProc("SetProcessDpiAwareness")
+)
+
+const (
+	GMEM_MOVEABLE  = 0x0002
+	DIB_RGB_COLORS = 0
+	SRCCOPY        = 0x00CC0020
+
+	bitBlt_SRCCOPY = 0x00CC0020
+)
+
+type POINT struct {
+	X, Y int32
+}
+
+type CURSORINFO struct {
+	CbSize      uint32
+	Flags       uint32
+	HCursor     windows.Handle
+	PtScreenPos POINT
+}
+
+type ICONINFO struct {
+	FIcon    bool
+	XHotspot uint32
+	YHotspot uint32
+	HbmMask  windows.Handle
+	HbmColor windows.Handle
+}
+
+type BITMAPINFOHEADER struct {
+	BiSize          uint32
+	BiWidth         int32
+	BiHeight        int32
+	BiPlanes        uint16
+	BiBitCount      uint16
+	BiCompression   uint32
+	BiSizeImage     uint32
+	BiXPelsPerMeter int32
+	BiYPelsPerMeter int32
+	BiClrUsed       uint32
+	BiClrImportant  uint32
+}
+
+type BITMAPINFO struct {
+	BmiHeader BITMAPINFOHEADER
+}
+
+func GetCursorImage(cursorPos image.Point) (image.Image, error) {
+	var cursorInfo CURSORINFO
+	cursorInfo.CbSize = uint32(unsafe.Sizeof(cursorInfo))
+	ret, _, err := getCursorInfo.Call(uintptr(unsafe.Pointer(&cursorInfo)))
+	if ret == 0 {
+		return nil, err
+	}
+
+	if cursorInfo.Flags == 0 {
+		return nil, nil
+	}
+
+	var iconInfo ICONINFO
+	ret, _, err = getIconInfo.Call(uintptr(cursorInfo.HCursor), uintptr(unsafe.Pointer(&iconInfo)))
+	if ret == 0 {
+		return nil, err
+	}
+
+	if iconInfo.HbmColor != 0 {
+		// If the color bitmap exists, use it
+		return loadBitmap(iconInfo.HbmColor, cursorPos)
+	} else if iconInfo.HbmMask != 0 {
+		// If only the mask bitmap exists, use it
+		return loadBitmap(iconInfo.HbmMask, cursorPos)
+	}
+
+	return nil, nil
+}
+
+func loadBitmap(hBitmap windows.Handle, cursorPos image.Point) (image.Image, error) {
+	hdc := win.GetDC(0)
+	if hdc == 0 {
+		return nil, syscall.GetLastError()
+	}
+	defer win.ReleaseDC(0, hdc)
+
+	memoryDC := win.CreateCompatibleDC(hdc)
+	if memoryDC == 0 {
+		return nil, syscall.GetLastError()
+	}
+	defer win.DeleteDC(memoryDC)
+
+	oldBitmap := win.SelectObject(memoryDC, win.HGDIOBJ(hBitmap))
+	if oldBitmap == 0 {
+		return nil, syscall.GetLastError()
+	}
+	defer win.SelectObject(memoryDC, oldBitmap)
+
+	// Initialize BITMAPINFOHEADER fields
+	var bmpInfo BITMAPINFO
+	bmpInfo.BmiHeader.BiSize = uint32(unsafe.Sizeof(bmpInfo.BmiHeader))
+	bmpInfo.BmiHeader.BiPlanes = 1
+	bmpInfo.BmiHeader.BiBitCount = 32
+	bmpInfo.BmiHeader.BiCompression = 0 // BI_RGB
+	bmpInfo.BmiHeader.BiSizeImage = 0
+
+	//////
+
+	dcSrc, _, err := procGetDC.Call(uintptr(hBitmap))
+	if dcSrc == 0 {
+		return nil, fmt.Errorf("Error preparing screen capture: %s", err)
+	}
+	defer procReleaseDC.Call(0, dcSrc)
+
+	dcDst, _, err := procCreateCompatibleDC.Call(dcSrc)
+	if dcDst == 0 {
+		return nil, fmt.Errorf("Error creating DC for drawing: %s", err)
+	}
+	defer procDeleteDC.Call(dcDst)
+
+	bitmapData := unsafe.Pointer(uintptr(0))
+	bitmap, _, err := getDIBits.Call(
+		dcDst,
+		uintptr(unsafe.Pointer(&bmpInfo)),
+		0,
+		uintptr(unsafe.Pointer(&bitmapData)), 0, 0)
+	if bitmap == 0 {
+		return nil, fmt.Errorf("Error creating bitmap for screen capture: %s", err)
+	}
+	defer procDeleteObject.Call(bitmap)
+
+	// Extract width and height from BITMAPINFOHEADER
+	width := int(bmpInfo.BmiHeader.BiWidth)
+	height := int(bmpInfo.BmiHeader.BiHeight)
+	if height < 0 {
+		height = -height
+	}
+
+	// Select the object and paint it
+	procSelectObject.Call(dcDst, bitmap)
+	ret, _, err := procBitBlt.Call(
+		dcDst, 0, 0, uintptr(width), uintptr(height),
+		dcSrc, uintptr(cursorPos.X), uintptr(cursorPos.Y), bitBlt_SRCCOPY)
+	if ret == 0 {
+		return nil, fmt.Errorf("Error capturing screen: %s", err)
+	}
+
+	// Allocate memory for the bitmap data
+	bitmapDataSize := uintptr(((int64(width)*int64(bmpInfo.BmiHeader.BiBitCount) + 31) / 32) * 4 * int64(height))
+	hmem := win.GlobalAlloc(GMEM_MOVEABLE, bitmapDataSize)
+	if hmem == 0 {
+		return nil, syscall.GetLastError()
+	}
+	defer win.GlobalFree(hmem)
+
+	// Convert the bitmap to an image.Image. We first start by directly
+	// creating a slice. This is unsafe but we know the underlying structure
+	// directly.
+	var slice []byte
+	sliceHdr := (*reflect.SliceHeader)(unsafe.Pointer(&slice))
+	sliceHdr.Data = uintptr(bitmapData)
+	sliceHdr.Len = width * height * 4
+	sliceHdr.Cap = sliceHdr.Len
+
+	// Using the raw data, grab the RGBA data and transform it into an image.RGBA
+	imageBytes := make([]byte, len(slice))
+	for i := 0; i < len(imageBytes); i += 4 {
+		imageBytes[i], imageBytes[i+2], imageBytes[i+1], imageBytes[i+3] = slice[i+2], slice[i], slice[i+1], slice[i+3]
+	}
+
+	// The window gets screenshotted upside down and I don't know why.
+	// Flip it.
+	img := &image.RGBA{imageBytes, 4 * width, image.Rect(0, 0, width, height)}
+	dst := image.NewRGBA(img.Bounds())
+	gift.New(gift.FlipVertical()).Draw(dst, img)
+
+	return img, nil
+}
+
+func OverlayCursor(screenImg *image.RGBA, cursorImg image.Image, cursorPos image.Point) {
+	bounds := cursorImg.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			cursorColor := cursorImg.At(x, y)
+			if cursorColor != (image.Transparent) { // Adjust this condition based on your cursor image transparency
+				screenImg.Set(cursorPos.X+x, cursorPos.Y+y, cursorColor)
+			}
+		}
+	}
+}
